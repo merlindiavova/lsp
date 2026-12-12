@@ -76,6 +76,16 @@ local snippets_found, snippets = pcall(require, "plugins.snippets")
 ---@field uri lsp.protocol.DocumentUri
 ---@field diagnostics lsp.protocol.Diagnostic[]
 
+---@class lsp.plugin.showmessageparams
+---@field type lsp.protocol.MessageType
+---@field message string
+
+---Least time between two automatic restarts of the same server.
+local RESTART_SPACING_SECONDS = 5
+
+---Longest a crash-looping server waits before its next automatic restart.
+local MAX_RESTART_SPACING_SECONDS = 120
+
 --
 -- Main plugin functionality
 --
@@ -528,11 +538,15 @@ end
 ---Collect document diagnostics that overlap a range.
 ---@param doc core.doc
 ---@param range lsp.protocol.Range
+---@param server_name? string Only this server's diagnostics; all when nil.
 ---@return lsp.protocol.Diagnostic[]
-local function get_code_action_diagnostics(doc, range)
-  local diagnostic_messages = diagnostics.get(doc.filename)
-    or diagnostics.get(core.project_absolute_path(doc.filename))
-    or diagnostics.get(core.normalize_to_project_dir(doc.abs_filename or doc.filename))
+local function get_code_action_diagnostics(doc, range, server_name)
+  local diagnostic_messages = diagnostics.get(doc.filename, nil, server_name)
+    or diagnostics.get(core.project_absolute_path(doc.filename), nil, server_name)
+    or diagnostics.get(
+      core.normalize_to_project_dir(doc.abs_filename or doc.filename),
+      nil, server_name
+    )
   local result = json.array()
 
   for _, diagnostic in ipairs(diagnostic_messages or {}) do
@@ -1099,11 +1113,15 @@ function lsp.start_server(filename, project_directory)
                 sname
               )
             end
-            local last_shutdown = lsp.servers_running[sname] and lsp.servers_running[sname].last_shutdown or 0
-            lsp.servers_running = util.table_remove_key(
-              lsp.servers_running,
-              sname
-            )
+            local last_restart_time = self.last_shutdown or 0
+            -- The table may already hold a replacement started by another
+            -- path; only this server's own entry is removed.
+            if lsp.servers_running[sname] == self then
+              lsp.servers_running = util.table_remove_key(
+                lsp.servers_running,
+                sname
+              )
+            end
             if max_restarts > -1 and restarts_count >= max_restarts then
               core.log(
                 "[LSP]: %s reached the maximum amount of automatic restarts",
@@ -1111,18 +1129,46 @@ function lsp.start_server(filename, project_directory)
               )
               return
             end
-            if system.get_time() - last_shutdown >= 5 then
+
+            -- A server that dies again soon after a restart waits twice as
+            -- long each time, so a crash loop backs off instead of spinning,
+            -- but the language is never left without a server for good.
+            local previous_spacing = self.restart_spacing_seconds
+              or RESTART_SPACING_SECONDS
+            local seconds_since_restart = system.get_time() - last_restart_time
+            local restart_spacing = RESTART_SPACING_SECONDS
+            local wait_seconds = 0
+            if seconds_since_restart < previous_spacing then
+              restart_spacing = math.min(
+                previous_spacing * 2, MAX_RESTART_SPACING_SECONDS
+              )
+              wait_seconds = restart_spacing - seconds_since_restart
+            end
+            if wait_seconds > 0 then
+              core.log(
+                "[LSP]: %s will restart in %.0f seconds",
+                sname, wait_seconds
+              )
+            end
+
+            core.add_thread(function()
+              if wait_seconds > 0 then coroutine.yield(wait_seconds) end
+              if lsp.servers_running[sname] then return end
               lsp.start_servers()
-              if lsp.servers_running[sname] then
-                lsp.servers_running[sname].last_shutdown = system.get_time()
-                lsp.servers_running[sname].restarts_count = restarts_count + 1
-                lsp.servers_running[sname].max_restarts = max_restarts
+              local replacement = lsp.servers_running[sname]
+              if replacement then
+                replacement.last_shutdown = system.get_time()
+                replacement.restarts_count = restarts_count + 1
+                replacement.max_restarts = max_restarts
+                replacement.restart_spacing_seconds = restart_spacing
+                core.log("[LSP]: %s automatically restarted", sname)
+              else
                 core.log(
-                  "[LSP]: %s automatically restarted",
+                  "[LSP]: %s was not restarted: no open file needs it",
                   sname
                 )
               end
-            end
+            end)
           end
 
           -- Respond to workspace/configuration request
@@ -1272,7 +1318,9 @@ function lsp.start_server(filename, project_directory)
             end
 
             if params.diagnostics and #params.diagnostics > 0 then
-              local added = diagnostics.add(filename, params.diagnostics)
+              local added = diagnostics.add(
+                filename, params.diagnostics, server.name
+              )
 
               if
                 added and diagnostics.lintplus_found
@@ -1286,8 +1334,13 @@ function lsp.start_server(filename, project_directory)
                 diagnostics.lintplus_populate_delayed(filename)
               end
             else
-              diagnostics.clear(filename)
-              diagnostics.lintplus_clear_messages(filename)
+              diagnostics.clear(filename, server.name)
+              -- Other servers may still have diagnostics for the file.
+              if diagnostics.get(filename) then
+                diagnostics.lintplus_populate_delayed(filename)
+              else
+                diagnostics.lintplus_clear_messages(filename)
+              end
             end
           end
         )
@@ -1365,6 +1418,21 @@ function lsp.stop_servers()
        core.redraw = true
     end
   end
+end
+
+---Stops one server and starts it again for the open documents that need
+---it, so it rereads configuration that only loads at startup.
+---@param name string The server's name, as given to `lsp.add_server`.
+---@return boolean restarted False when that server was not running.
+function lsp.restart_server(name)
+  local server = lsp.servers_running[name]
+  if not server then return false end
+
+  server:exit()
+  lsp.servers_running = util.table_remove_key(lsp.servers_running, name)
+  core.log("[LSP] restarting %s", name)
+  lsp.start_servers()
+  return true
 end
 
 ---Start only the needed servers by current opened documents.
@@ -2291,8 +2359,9 @@ function lsp.request_code_actions(doc, line1, col1, line2, col2)
     local server = lsp.servers_running[name]
     if server.capabilities.codeActionProvider then
       local request_params = get_buffer_range_params(doc, line1, col1, line2, col2)
+      -- A server can only act on the diagnostics it reported itself.
       request_params.context.diagnostics = get_code_action_diagnostics(
-        doc, request_params.range
+        doc, request_params.range, server.name
       )
       request_params.context.triggerKind = protocol.CodeActionTriggerKind.Invoked
 
@@ -2706,24 +2775,12 @@ start_server_polling = function()
     while next(lsp.servers_running) do
       local servers_running = false
       for _,server in pairs(lsp.servers_running) do
-        -- Send raw data to server which is usually big and slow in a
-        -- non blocking way by creating a coroutine just for it.
-        if #server.raw_list > 0 then
-          local raw_send = coroutine.create(function()
-            server:process_raw()
-          end)
-          coroutine.resume(raw_send)
-          while coroutine.status(raw_send) ~= "dead" do
-            -- while sending raw request we only read from lsp to not
-            -- conflict with the written raw data so remember no calls
-            -- here to: server:process_client_responses()
-            -- or server:process_notifications()
-            server:process_errors(config.plugins.lsp.log_server_stderr)
-            server:process_responses()
-            coroutine.yield(0.001)
-            coroutine.resume(raw_send)
-          end
-        end
+        -- Every message goes through the server's outbox, which writes whole
+        -- messages in order, so a big raw message can never interleave with
+        -- the others. Flushing first keeps a message the server was too busy
+        -- to take moving on every tick.
+        server:flush_outbox()
+        server:process_raw()
 
         if not config.plugins.lsp.more_yielding then
           server:process_notifications()
@@ -3579,5 +3636,6 @@ core.add_thread(function()
     end
   end
 end)
+
 
 return lsp

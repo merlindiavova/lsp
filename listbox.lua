@@ -86,6 +86,8 @@ local settings = {
 local mt = { __tostring = function(t) return t.text end }
 local markdown_view
 local markdown_rect
+---@type { view: core.markdownview, area_w: number, width: number }?
+local markdown_width
 local popup, sync_popup
 
 --------------------------------------------------------------------------------
@@ -103,6 +105,16 @@ local function get_active_view()
   if getmetatable(core.active_view) == DocView then
     return core.active_view
   end
+end
+
+---The area views are drawn in, in the same units as their positions.
+---`system.get_window_size` reports the window in the operating system's
+---units, which can differ from these on high-density screens, and popups
+---sized from it came out cramped.
+---@return number width
+---@return number height
+local function get_render_size()
+  return core.root_view.size.x, core.root_view.size.y
 end
 
 local function get_anchor_position(active_view)
@@ -187,7 +199,7 @@ local function get_suggestions_rect(active_view)
   x = x - padding_x
   y = y - padding_y
 
-  local win_w = system.get_window_size(core.window)
+  local win_w = get_render_size()
   if (width/win_w*100) >= 85 and (width+style.padding.x*4) < win_w then
     x = win_w - width - style.padding.x*2
   elseif width > (win_w - x) then
@@ -307,20 +319,49 @@ local function position_markdown_box(av)
     return
   end
 
-  local x, y = get_anchor_position(av)
-  if not x then
+  local anchor_x, anchor_y = get_anchor_position(av)
+  if not anchor_x then
     return
   end
 
-  local win_w, win_h = system.get_window_size(core.window)
-  local width = math.min(math.max(360 * SCALE, win_w * 0.45), win_w - x - style.padding.x * 2)
-  if width < 180 * SCALE then
-    width = win_w - style.padding.x * 4
-    x = style.padding.x * 2
+  local area_w, area_h = get_render_size()
+  local margin_x, margin_y = style.padding.x, style.padding.y
+
+  -- As wide as the content needs, up to half the window, so short docs get
+  -- a small box and long code lines rarely need sideways scrolling. Chosen
+  -- once per popup: measuring at two widths every frame would lay the
+  -- document out twice per frame, and restart a large one's layout forever.
+  if not markdown_width or markdown_width.view ~= markdown_view or markdown_width.area_w ~= area_w then
+    local max_width = math.min(math.max(480 * SCALE, area_w * 0.5), area_w - margin_x * 2)
+    local content_width = markdown_view:get_rendered_size(max_width)
+    markdown_width = {
+      view = markdown_view,
+      area_w = area_w,
+      width = math.max(math.min(content_width, max_width), 160 * SCALE),
+    }
   end
+  local width = markdown_width.width
   local _, content_height = markdown_view:get_rendered_size(width)
-  local available_height = win_h - y - style.padding.y
-  local height = math.min(content_height, math.max(available_height, 1), math.max(120 * SCALE, win_h * 0.55))
+
+  -- Shift left rather than squeeze when the hovered word is near the edge.
+  local x = math.max(margin_x, math.min(anchor_x, area_w - margin_x - width))
+
+  -- Below the hovered line when it fits, else on whichever side has room.
+  local line_height = av:get_line_height()
+  local line_top = settings.above_text and (anchor_y + line_height + margin_y)
+    or (anchor_y - line_height - margin_y)
+  local below_top = line_top + line_height + margin_y
+  local room_below = area_h - below_top - margin_y
+  local room_above = line_top - margin_y * 2
+  local wanted = math.min(content_height, math.max(160 * SCALE, area_h * 0.6))
+
+  local y, height
+  if room_below >= wanted or room_below >= room_above then
+    y, height = below_top, math.max(math.min(wanted, room_below), 1)
+  else
+    height = math.max(math.min(wanted, room_above), 1)
+    y = line_top - margin_y - height
+  end
 
   if View.set_floating then
     markdown_view:set_floating_bounds(x, y, width, height)
@@ -522,7 +563,7 @@ end
 ---@param on_hide? fun() Called once when this display closes or is replaced
 function listbox.show_text(text, position, on_hide)
   if text and type("text") == "string" then
-    local win_w = system.get_window_size(core.window) - style.padding.x * 6
+    local win_w = get_render_size() - style.padding.x * 6
     text = util.wrap_text(text, style.font, win_w)
 
     local items = {}

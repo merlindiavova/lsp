@@ -12,6 +12,7 @@ local util = require "plugins.lsp.util"
 local protocol = require "plugins.lsp.protocol"
 local transport = require "plugins.lsp.transport"
 local WorkProgress = require "plugins.lsp.workprogress"
+local Outbox = require "plugins.lsp.outbox"
 local Object = require "core.object"
 
 ---@alias lsp.server.protocolparams lsp.protocol.LSPArray | lsp.protocol.LSPObject
@@ -63,9 +64,9 @@ local Object = require "core.object"
 ---@field public raw_list lsp.server.request[]
 ---@field public work_progress lsp.workprogress
 ---@field public pending_message_requests integer Number of server questions awaiting a user response.
----@field public command table<integer, string>? 
----@field public write_fails integer
----@field public write_fails_before_shutdown integer
+---@field public command table<integer, string>?
+---@field public outbox lsp.outbox | nil
+---@field public lifecycle lsp.server.Lifecycle
 ---@field public verbose boolean
 ---@field public initialized boolean
 ---@field public hitrate_list table<string, { count: integer, timestamp: integer }>
@@ -80,6 +81,10 @@ local Object = require "core.object"
 ---@field public shutdown_reason string | nil
 ---@field public restarts_count integer
 ---@field public max_restarts integer
+---When this server was started by an automatic restart; nil otherwise.
+---@field public last_shutdown number | nil
+---How long the next automatic restart waits if this server dies soon.
+---@field public restart_spacing_seconds number | nil
 ---@field public transport_kind lsp.transport.kind
 ---@field public host string | nil
 ---@field public port integer | nil
@@ -142,6 +147,18 @@ local Server = Object:extend()
 ---Default timeout when sending a request to lsp server.
 ---@type integer Time in seconds
 Server.DEFAULT_TIMEOUT = 10
+
+---How long a server may accept no input at all before it is restarted.
+---phpactor has been measured refusing input for up to 4.5 seconds while it
+---works, so this leaves a wide margin before declaring it hung.
+---@type number Time in seconds
+Server.WRITE_STALL_LIMIT_SECONDS = 30
+
+---@enum lsp.server.Lifecycle
+Server.Lifecycle = {
+  Active = "active",
+  ShutDown = "shut_down",
+}
 
 ---The maximum amount of data to retrieve when reading from server.
 ---@type integer Amount of bytes
@@ -266,14 +283,11 @@ function Server:new(options)
   self.transport_kind = options.transport or "stdio"
   self.host = options.host
   self.port = options.port
-  self.write_fails = 0
+  self.outbox = nil
+  self.lifecycle = Server.Lifecycle.Active
   self.fatal_error = false
   self.snippets = options.snippets
   self.fake_snippets = options.fake_snippets or false
-  -- TODO: We may need to lower this but tests so far show that some servers
-  -- may actually fail to write many of the request sent to it if it is
-  -- indexing the workspace source code or other heavy tasks.
-  self.write_fails_before_shutdown = 60
   self.verbose = options.verbose or false
   self.last_restart = system.get_time()
   self.initialized = false
@@ -290,6 +304,7 @@ function Server:new(options)
   end
 
   self.transport = transport.new(options)
+  self.outbox = Outbox(self.transport, Server.WRITE_STALL_LIMIT_SECONDS)
   self.quit_timeout = options.quit_timeout or 60
   self.exit_timer = nil
   self.capabilities = nil
@@ -518,7 +533,9 @@ function Server:initialize(workspace, editor_name, editor_version)
           )
         end
 
-        while not server:notify('initialized') do end -- required by protocol
+        -- Required by the protocol. Queuing fails only when the transport
+        -- has stopped, and the queue processors shut the server down then.
+        if not server:notify('initialized') then return end
 
         -- We wait a few seconds to prevent initialization issues
         coroutine.yield(3)
@@ -653,6 +670,7 @@ function Server:process_notifications()
   if not self.initialized then return end
   local ready, pending = self:update_transport()
   if pending or not ready then return end
+  if not self:flush_outbox() then return end
 
   -- Clone table as we remove elements while iterating it
   local notifications = {}
@@ -681,29 +699,22 @@ function Server:process_notifications()
         )
     end
 
-    local written, errmsg = self:write_request(data)
+    local queued, errmsg = self:write_request(data, request.callback and function()
+      request.callback(self)
+    end)
 
-    if self.verbose then
-      if not written then
-        self:log(
-          "Failed sending notification '%s' with error: %s",
-          request.method,
-          errmsg or "unknown"
-        )
-      end
-    end
-
-    if written then
-      if request.callback then
-        request.callback(self)
-      end
-      table.remove(self.notification_list, index)
-      self.write_fails = 0
-      return request
-    else
+    if not queued then
+      self:log(
+        "Failed sending notification '%s' with error: %s",
+        request.method,
+        errmsg or "unknown"
+      )
       self:shutdown_if_needed()
       return
     end
+
+    table.remove(self.notification_list, index)
+    return request
   end
 end
 
@@ -711,6 +722,7 @@ end
 function Server:process_requests()
   local ready, pending = self:update_transport()
   if pending or not ready then return nil end
+  local outbox_is_empty = self:flush_outbox()
   local remove_request = nil
   for index, request in ipairs(self.request_list) do
     -- Initialization may wait for the user to answer a server question.
@@ -730,7 +742,7 @@ function Server:process_requests()
       break
     end
 
-    if request.times_sent == 0 then
+    if request.times_sent == 0 and outbox_is_empty then
       -- only process when initialized or the initialize request
       -- which should be the first one.
       if not self.initialized and request.id ~= 1 then
@@ -746,12 +758,12 @@ function Server:process_requests()
 
       local data = json.encode(message)
 
-      local written, errmsg = self:write_request(data)
+      local queued, errmsg = self:write_request(data)
 
       if self.verbose then
-        if written then
+        if queued then
           self:log(
-            "Sent request '%s':\n%s",
+            "Queued request '%s':\n%s",
             request.method,
             util.jsonprettify(data)
           )
@@ -765,13 +777,11 @@ function Server:process_requests()
         end
       end
 
-      if written then
+      if queued then
         request.timestamp = os.time() + (request.timeout or 1)
         request.times_sent = 1
-        self.write_fails = 0
         return request
       else
-        request.timestamp = os.time() + 1
         self:shutdown_if_needed()
         return nil
       end
@@ -835,6 +845,8 @@ function Server:process_client_responses()
 
   ::send_responses::
   for index, response in ipairs(self.response_list) do
+    if not self:flush_outbox() then return end
+
     local message = {
       jsonrpc = '2.0',
       id = response.id
@@ -852,27 +864,21 @@ function Server:process_client_responses()
         self:log("Sending client response:\n%s", util.jsonprettify(data))
     end
 
-    local written, errmsg = self:write_request(data)
+    local queued, errmsg = self:write_request(data)
 
-    if self.verbose then
-      if not written then
-        self:log(
-          "Failed sending client response '%s' with error: %s",
-          response.id,
-          errmsg or "unknown"
-        )
-      end
-    end
-
-    if written then
-      self.write_fails = 0
-      table.remove(self.response_list, index)
-      -- restart loop after removing from table to prevent issues
-      goto send_responses
-    else
+    if not queued then
+      self:log(
+        "Failed sending client response '%s' with error: %s",
+        response.id,
+        errmsg or "unknown"
+      )
       self:shutdown_if_needed()
       return
     end
+
+    table.remove(self.response_list, index)
+    -- restart loop after removing from table to prevent issues
+    goto send_responses
   end
 end
 
@@ -890,48 +896,47 @@ function Server:process_errors(log_errors)
   return errors
 end
 
----Sends raw data to the server process and ensures that all of it is written
----if no errors occur, otherwise it returns false and the error message. Notice
----that this function can perform yielding when ran inside of a coroutine.
----@param data string
----@return boolean sent
----@return string? errmsg
-function Server:send_data(data)
-  local failures, data_len = 0, #data
-  local written, errmsg = self.transport:write(data)
-  local total_written = written or 0
-  local co, is_main = coroutine.running()
-  local co_running = (not is_main and co) and true or false
-
-  while total_written < data_len and not errmsg do
-    written, errmsg = self.transport:write(data:sub(total_written + 1))
-    total_written = total_written + (written or 0)
-
-    if (not written or written <= 0) and not errmsg then
-      failures = failures + 1
-      if failures > 19 then -- after ~1000ms we error out
-        errmsg = "maximum amount of consecutive failures reached"
-        break
-      end
-
-      if co_running then
-        -- with each consecutive fail the yield timeout is increased by 5ms
-        coroutine.yield((failures * 5) / 1000)
-      end
-    else
-      failures = 0
-    end
+---Writes as much of the outbox as the server accepts now. A server that has
+---accepted nothing for `WRITE_STALL_LIMIT_SECONDS`, or whose transport
+---failed, is shut down with the reason, so it restarts with a clean stream.
+---@return boolean outbox_is_empty True when the next message may be queued.
+---The queue of messages waiting to be written to this server, made on first
+---use for a server whose transport was set without the constructor.
+---@return lsp.outbox | nil
+function Server:get_outbox()
+  if not self.outbox and self.transport then
+    self.outbox = Outbox(self.transport, Server.WRITE_STALL_LIMIT_SECONDS)
   end
-
-  if errmsg then
-    self:log("Error sending data: '%s'\n%s", errmsg, data)
-  end
-
-  return total_written == data_len, errmsg
+  return self.outbox
 end
 
----Send one of the queued chunks of raw data to lsp server which are
----usually huge, like the textDocument/didOpen notification.
+function Server:flush_outbox()
+  if not self:get_outbox() then return false end
+
+  local now = system.get_time()
+  local outcome, errmsg = self.outbox:flush(now)
+
+  if outcome == Outbox.FlushOutcome.Drained then
+    return true
+  elseif outcome == Outbox.FlushOutcome.Waiting then
+    return false
+  elseif outcome == Outbox.FlushOutcome.Stalled then
+    self.shutdown_reason = string.format(
+      "it accepted no input for %d seconds",
+      math.floor(self.outbox:seconds_without_progress(now))
+    )
+  else
+    self.shutdown_reason = "writing to it failed: " .. tostring(errmsg)
+  end
+
+  self:log("Stopping the server because %s", self.shutdown_reason)
+  self.fatal_error = true
+  self:shutdown_if_needed()
+  return false
+end
+
+---Queues one of the big raw messages, like a full-document
+---textDocument/didChange, once everything queued before it has gone.
 function Server:process_raw()
   if not self.initialized then return end
   local ready, pending = self:update_transport()
@@ -953,60 +958,33 @@ function Server:process_raw()
     return
   end
 
-  local sent = false
-  for index, raw in ipairs(self.raw_list) do
-    raw.sending = true
-    if type(raw.raw_data) == "function" then
-      raw.raw_data = raw.raw_data()
-    end
+  if not self:flush_outbox() then return end
 
-    -- first send the header
-    if
-      not self:send_data(string.format(
-        'Content-Length: %d\r\n\r\n', #raw.raw_data
-      ))
-    then
-      break
-    end
+  local raw = self.raw_list[1]
+  if not raw then return end
 
+  raw.sending = true
+  if type(raw.raw_data) == "function" then
+    raw.raw_data = raw.raw_data()
+  end
+
+  -- Once queued, the message is committed: it leaves the raw list so a
+  -- newer update cannot overwrite it halfway through being written.
+  table.remove(self.raw_list, 1)
+
+  local queued, errmsg = self:write_request(raw.raw_data, function()
     if self.verbose then
-      self:log("Raw header written")
+      self:log("Raw message '%s' written", raw.method)
     end
-
-    -- send content in chunks
-    local chunks = 10 * 1024
-    raw.raw_data = raw.raw_data
-
-    while #raw.raw_data > 0 do
-      if #raw.raw_data > chunks then
-        -- TODO: perform proper error handling
-        self:send_data(raw.raw_data:sub(1, chunks))
-        raw.raw_data = raw.raw_data:sub(chunks+1)
-      else
-        -- TODO: perform proper error handling
-        self:send_data(raw.raw_data)
-        raw.raw_data = ""
-      end
-
-      self.write_fails = 0
-
-      coroutine.yield(0.001)
-    end
-
-    if self.verbose then
-      self:log("Raw content written")
-    end
-
     if raw.callback then
       raw.callback(self, raw)
     end
+  end)
 
-    table.remove(self.raw_list, index)
-    sent = true
-    break
+  if not queued then
+    self:log("Failed sending raw message '%s' with error: %s", raw.method, errmsg or "unknown")
+    self:shutdown_if_needed()
   end
-
-  if sent then collectgarbage("collect") end
 end
 
 ---Help controls the amount of requests sent to the lsp server per second
@@ -1405,9 +1383,6 @@ function Server:read_responses(timeout)
     end
 
     if #responses > 0 then
-      -- Reset write fails since server is sending responses
-      self.write_fails = 0
-
       return responses
     end
   elseif self.verbose and timeout > 0 then
@@ -1456,26 +1431,25 @@ function Server:read_errors(timeout)
   return output or ""
 end
 
----Try to send a request to a server in a specific amount of time.
+---Queues a message behind every message already waiting, and writes as much
+---as the server accepts now. The rest is written on later ticks, never
+---abandoned halfway, so the server always reads whole messages.
 ---@param data lsp.server.protocolmessage | string Table or string with the json request
----@return boolean written
+---@param on_written? fun() Called once the last byte has been written.
+---@return boolean queued
 ---@return string? errmsg
-function Server:write_request(data)
-  if not self.transport:is_running() then
-    return false
+function Server:write_request(data, on_written)
+  if not self:get_outbox() or not self.transport:is_running() then
+    return false, "the server is not running"
   end
 
   if type(data) == "table" then
     data = json.encode(data)
   end
 
-  -- WARNING: send_data performs yielding which can pontentially cause a
-  -- race condition, in case of future issues this may be the root cause.
-  return self:send_data(string.format(
-    'Content-Length: %d\r\n\r\n%s',
-    #data,
-    data
-  ))
+  self.outbox:enqueue_message(data, system.get_time(), on_written)
+  self:flush_outbox()
+  return true
 end
 
 function Server:log(message, ...)
@@ -1638,6 +1612,10 @@ function Server:stop()
     self.transport:stop()
   end
 
+  if self.outbox then
+    self.outbox:discard()
+  end
+
   self.request_list = {}
   self.response_list = {}
   self.notification_list = {}
@@ -1647,21 +1625,18 @@ function Server:stop()
   self.pending_message_requests = 0
 end
 
----Shutdown the server if not running or amount of write fails
----reached the maximum allowed.
+---Shuts the server down if its transport stopped or it hit a fatal error.
+---A server shuts down once: the queue processors that notice the same dead
+---transport later in the tick must not announce it again, or the restart
+---handler would remove the replacement server that the first announcement
+---started.
 function Server:shutdown_if_needed()
-  if
-    self.write_fails >= self.write_fails_before_shutdown
-    or
-    not self.transport:is_running()
-    or
-    self.fatal_error
-  then
-    self:stop()
-    self:on_shutdown()
-    return
-  end
-  self.write_fails = self.write_fails + 1
+  if self.lifecycle == Server.Lifecycle.ShutDown then return end
+  if self.transport:is_running() and not self.fatal_error then return end
+
+  self.lifecycle = Server.Lifecycle.ShutDown
+  self:stop()
+  self:on_shutdown()
 end
 
 ---Can be overwritten to handle server shutdowns.
@@ -1686,6 +1661,7 @@ function Server:exit()
   -- send exit notification
   self:notify('exit')
 
+  self.lifecycle = Server.Lifecycle.ShutDown
   self:stop()
 end
 

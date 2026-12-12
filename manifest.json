@@ -7,7 +7,6 @@
       "version": "0.19.1",
       "mod_version": "3.12.3",
       "dependencies": {
-        "lintplus": { "version": ">=0.6" },
         "snippets": { },
         "lsp_snippets": { }
       },

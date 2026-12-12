@@ -67,6 +67,17 @@ local function send_notification(server)
   finish(coroutine.create(function() server:process_notifications() end))
 end
 
+---Holds every write until `release` is called, as a server whose input pipe
+---is full would.
+local function block_writes(server)
+  local write, blocked = server.transport.write, true
+  server.transport.write = function(transport, data)
+    if blocked then return 0 end
+    return write(transport, data)
+  end
+  return function() blocked = false end
+end
+
 local function messages(writes)
   local wire, result = table.concat(writes), {}
   while #wire > 0 do
@@ -213,20 +224,16 @@ test.describe("LSP document synchronization", function()
 
   test.test("full sync preserves and coalesces edits made during a send", function()
     local server, writes = make_server(protocol.TextDocumentSyncKind.Full)
+    local release = block_writes(server)
     local doc = make_doc("inflight", ("long document\n"):rep(2000))
     edit(doc, "first ")
     local first_text, first_version = table.concat(doc.lines), doc.lsp_version
-    local co = coroutine.create(function() server:process_raw() end)
-    resume(co)
-    test.equal(coroutine.status(co), "suspended")
+    send(server)
     test.is_nil(doc.lsp_changes[server])
     for index = 1, 5 do edit(doc, tostring(index)) end
-    test.equal(#server.raw_list, 2)
-    local next_changes = doc.lsp_changes[server]
-    finish(co)
     test.equal(#server.raw_list, 1)
-    test.equal(doc.lsp_changes[server], next_changes)
     local expected, version = table.concat(doc.lines), doc.lsp_version
+    release()
     send(server)
     local sent = messages(writes)
     test.equal(#sent, 2)
@@ -255,16 +262,15 @@ test.describe("LSP document synchronization", function()
 
   test.test("completion waits for the current full sync snapshot", function()
     local server = make_server(protocol.TextDocumentSyncKind.Full)
+    local release = block_writes(server)
     local doc = make_doc("completion")
     local completions = 0
     lsp.request_signature = function() completions = completions + 1 end
     edit(doc, "A", true)
-    local co = coroutine.create(function() server:process_raw() end)
-    resume(co)
+    send(server)
     test.equal(completions, 0)
     edit(doc, "B", true)
-    finish(co)
-    test.equal(completions, 0)
+    release()
     send(server)
     test.equal(completions, 1)
   end)
@@ -369,18 +375,14 @@ test.describe("LSP document synchronization", function()
       writes[#writes + 1] = data:sub(1, count)
       return count
     end
-    local co = coroutine.create(function() server:process_notifications() end)
-    resume(co)
-    test.equal(coroutine.status(co), "suspended")
+    send_notification(server)
     test.is_nil(doc.lsp_changes[server])
     doc:undo()
     local undo_changes = doc.lsp_changes[server]
     test.equal(#first_changes, 6)
     test.equal(#undo_changes, 6)
-    test.equal(#server.notification_list, 2)
+    test.equal(#server.notification_list, 1)
     blocked = false
-    finish(co)
-    test.equal(doc.lsp_changes[server], undo_changes)
     send_notification(server)
     local sent = messages(writes)
     test.equal(#sent, 2)
@@ -414,13 +416,9 @@ test.describe("LSP document synchronization", function()
 
   test.test("verbose deferred notifications evaluate params only at serialization", function()
     local server, writes = make_server(protocol.TextDocumentSyncKind.Incremental)
-    local calls, blocked = 0, true
+    local release = block_writes(server)
+    local calls = 0
     server.verbose, server.log = true, function() end
-    server.transport.write = function(_, data)
-      if blocked then return 0 end
-      writes[#writes + 1] = data
-      return #data
-    end
     local function params()
       calls = calls + 1
       return { value = calls }
@@ -429,12 +427,11 @@ test.describe("LSP document synchronization", function()
     server:push_notification("test", { params = params, overwrite = true })
     test.equal(calls, 0)
     test.equal(#server.notification_list, 1)
-    local co = coroutine.create(function() server:process_notifications() end)
-    resume(co)
-    resume(co)
+    send_notification(server)
+    send_notification(server)
     test.equal(calls, 1)
-    blocked = false
-    finish(co)
+    release()
+    send_notification(server)
     test.equal(calls, 1)
     test.equal(messages(writes)[1].params.value, 1)
   end)

@@ -751,8 +751,8 @@ test.describe("LSP transport", function()
 
       test.equal(server.transport_kind, "stdio")
       test.equal(server.transport.kind, "stdio")
-      test.ok(server:send_data("hello"))
-      test.equal(fake_transport.buffer, "hello")
+      test.ok(server:write_request("hello"))
+      test.equal(fake_transport.buffer, "Content-Length: 5\r\n\r\nhello")
       server:stop()
       test.ok(fake_transport.stopped)
     end)
@@ -827,7 +827,7 @@ test.describe("LSP transport", function()
     end)
   end)
 
-  test.test("server send_data retries partial and pending writes", function(context)
+  test.test("server writes retry partial and pending writes", function(context)
     local root = get_root(context)
     local old_net = rawget(_G, "net")
 
@@ -847,7 +847,7 @@ test.describe("LSP transport", function()
             fake_transport = {
               kind = options.transport or "tcp",
               startup_ok = true,
-              chunks = { 2, 0, 3 },
+              chunks = {},
               writes = {},
               write = function(self, data)
                 table.insert(self.writes, data)
@@ -886,18 +886,21 @@ test.describe("LSP transport", function()
         port = 7658
       })
 
-      local sent, errmsg = server:send_data("hello")
-      test.ok(sent)
-      test.is_nil(errmsg)
-      test.equal(fake_transport.writes[1], "hello")
-      test.equal(fake_transport.writes[2], "llo")
-      test.equal(fake_transport.writes[3], "llo")
+      local frame = "Content-Length: 5\r\n\r\nhello"
+      fake_transport.is_running = function() return true end
+      fake_transport.chunks = { 2, 0, #frame - 2 }
+      test.ok(server:write_request("hello"))
+      test.equal(fake_transport.writes[1], frame)
+      test.equal(fake_transport.writes[2], frame:sub(3))
+      test.equal(#fake_transport.writes, 2)
+      test.ok(server:flush_outbox())
+      test.equal(fake_transport.writes[3], frame:sub(3))
     end)
 
     rawset(_G, "net", old_net)
   end)
 
-  test.test("server process_raw writes large payloads in 10kb chunks", function(context)
+  test.test("server process_raw writes large payloads in 64kb slices", function(context)
     local root = get_root(context)
 
     with_package_resets({
@@ -953,7 +956,7 @@ test.describe("LSP transport", function()
         command = { "dummy-lsp" }
       })
       server.initialized = true
-      local chunk_size = 10 * 1024
+      local chunk_size = 64 * 1024
       local payload = ("x"):rep(chunk_size * 2 + 10)
 
       server:push_raw("textDocument/didOpen", {
@@ -969,12 +972,14 @@ test.describe("LSP transport", function()
       end
 
       local max_write = 0
-      for index, data in ipairs(fake_transport.writes) do
-        if index > 1 then
-          max_write = math.max(max_write, #data)
-        end
+      for _, data in ipairs(fake_transport.writes) do
+        max_write = math.max(max_write, #data)
       end
       test.equal(max_write, chunk_size)
+      test.equal(
+        table.concat(fake_transport.writes),
+        "Content-Length: " .. #payload .. "\r\n\r\n" .. payload
+      )
       test.equal(#server.raw_list, 0)
     end)
   end)

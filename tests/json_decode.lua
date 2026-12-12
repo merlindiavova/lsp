@@ -79,7 +79,6 @@ test.describe("LSP JSON decode errors", function()
           return bytes
         end
       },
-      write_fails = 1,
       log = function(_, format, message)
         test.equal(format, "JSON Parser Error: %s\n%s\n%s")
         test.ok(message:find("expected ']' or ','", 1, true))
@@ -90,7 +89,6 @@ test.describe("LSP JSON decode errors", function()
     pending = "Content-Length: " .. #data .. "\r\n\r\n" .. data
     local responses = server:read_responses(0)
     test.equal(responses[1].params.message, "ok")
-    test.equal(server.write_fails, 0)
   end)
 end)
 
